@@ -9,6 +9,7 @@ use crate::{
 
 pub mod error;
 pub mod node;
+pub mod pareto_prune_list;
 pub mod prune_list;
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,32 @@ impl<
             // Generate successors of the node.
             self.context
                 .generate_successors(indexed_node.cloned(), &mut prune_list);
+        }
+    }
+
+    /// Search until there are no open nodes left or `terminate` returns true.
+    ///
+    /// `terminate` is called for each node that is returned by the prune list (i.e. closed), before it is expanded.
+    /// If it returns true, then the search stops without expanding the node.
+    /// The remaining open nodes stay in the prune list.
+    ///
+    /// For example, with the [`ParetoPruneList`](pareto_prune_list::ParetoPruneList),
+    /// nodes are closed in the order of their [`ParetoCost::key`](pareto_prune_list::ParetoCost::key),
+    /// so this can stop the search once every identifier of interest has been closed.
+    pub fn search_until(&mut self, mut terminate: impl FnMut(&Context, &Node) -> bool) {
+        let prune_list = &mut self.datastructures.prune_list;
+
+        // Initialise with root nodes.
+        self.context.generate_root_nodes(prune_list);
+
+        while let Some(indexed_node) = prune_list.next() {
+            if terminate(&self.context, indexed_node.node) {
+                break;
+            }
+
+            // Generate successors of the node.
+            self.context
+                .generate_successors(indexed_node.cloned(), prune_list);
         }
     }
 
