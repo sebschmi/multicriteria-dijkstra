@@ -11,8 +11,7 @@ use crate::node::MulticriteriaDijkstraNode;
 /// The `is_target` flag of nodes must be dependent only on the identifier of the node.
 /// In other words, two nodes with the same identifier must have the same `is_target` value.
 pub trait MulticriteriaDijkstraPruneList:
-    Default
-    + Extend<NodeWithOptionalPredecessorAndIsTarget<Self::Node, Self::Index>>
+    Extend<NodeWithOptionalPredecessorAndIsTarget<Self::Node, Self::Index>>
     + Extend<NodeWithIsTarget<Self::Node>>
 {
     type Node: MulticriteriaDijkstraNode;

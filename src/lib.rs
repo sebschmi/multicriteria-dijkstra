@@ -43,7 +43,10 @@ impl<
     Context: MulticriteriaDijkstraContext<Node = Node>,
 > MulticriteriaDijkstra<PruneList, Context>
 {
-    pub fn new(context: Context) -> Self {
+    pub fn new(context: Context) -> Self
+    where
+        PruneList: Default,
+    {
         Self {
             datastructures: MulticriteriaDijkstraDatastructures::default(),
             context,
@@ -248,7 +251,7 @@ impl<PruneList: MulticriteriaDijkstraPruneList> MulticriteriaDijkstraDatastructu
     }
 }
 
-impl<PruneList: MulticriteriaDijkstraPruneList> Default
+impl<PruneList: MulticriteriaDijkstraPruneList + Default> Default
     for MulticriteriaDijkstraDatastructures<PruneList>
 {
     fn default() -> Self {

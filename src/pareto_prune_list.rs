@@ -315,7 +315,7 @@ where
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost> + Default>
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
     MulticriteriaDijkstraPruneList for ParetoPruneList<Node, Domination>
 where
     Node::Cost: ParetoCost + Clone,
