@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::{
-    node::{MulticriteriaDijkstraCost, MulticriteriaDijkstraNode},
+    node::{
+        CostDomination, DominationRelation, MulticriteriaDijkstraCost, MulticriteriaDijkstraNode,
+    },
     prune_list::{
         IndexedNode, MulticriteriaDijkstraPruneList, NodeWithIsTarget, NodeWithOptionalPredecessor,
         NodeWithOptionalPredecessorAndIsTarget,
@@ -34,6 +36,9 @@ mod tests;
 /// a node that is returned by [`next`](MulticriteriaDijkstraPruneList::next) is never dominated by a node that is inserted later.
 /// Hence, no node gets expanded that is pruned afterwards.
 ///
+/// Here, "dominates" refers to the domination relation of the [`ParetoPruneList`],
+/// which is [`MulticriteriaDijkstraCost::dominates`] by default, see [`DominationRelation`].
+///
 /// The [`ParetoPruneList`] stays correct if the key does not fulfil these requirements,
 /// but then it may expand nodes that get pruned later (it becomes *label-correcting*).
 pub trait ParetoCost: MulticriteriaDijkstraCost {
@@ -52,7 +57,18 @@ const INLINE_FRONT_ENTRIES: usize = 4;
 /// A prune list for an arbitrary domination relation.
 ///
 /// Unlike a prune list specialised to two criteria, this does not require the costs to be totally ordered in each criterion.
-/// It only uses [`MulticriteriaDijkstraCost::dominates`] and the [`ParetoCost::key`].
+/// It only uses the domination relation and the [`ParetoCost::key`].
+///
+/// The domination relation is given by the type parameter `Domination`.
+/// By default, this is [`CostDomination`], which uses [`MulticriteriaDijkstraCost::dominates`].
+/// A relation that depends on additional data (e.g. on parameters of the search that are the same for all nodes)
+/// can be passed with [`with_domination`](Self::with_domination).
+/// Then the prune list can be given to [`MulticriteriaDijkstra::with_prune_list`](crate::MulticriteriaDijkstra::with_prune_list).
+///
+/// The domination relation is kept by [`clear`](MulticriteriaDijkstraPruneList::clear).
+/// [`Default`] creates the prune list with the default value of the relation.
+/// Since [`MulticriteriaDijkstraPruneList`] requires [`Default`], the relation must implement [`Default`] as well,
+/// even if the prune list is always created with [`with_domination`](Self::with_domination).
 ///
 /// * Each identifier stores its Pareto front of pairwise non-dominated nodes in a small vector.
 ///   Domination checks scan the front linearly, so this is suitable for small fronts.
@@ -67,7 +83,7 @@ const INLINE_FRONT_ENTRIES: usize = 4;
 ///   since they may be predecessors of non-pruned nodes.
 /// * [`clear`](MulticriteriaDijkstraPruneList::clear) keeps the memory of all buffers for reuse,
 ///   including the entry vectors of the fronts of all identifiers.
-pub struct ParetoPruneList<Node: MulticriteriaDijkstraNode>
+pub struct ParetoPruneList<Node: MulticriteriaDijkstraNode, Domination = CostDomination>
 where
     Node::Cost: ParetoCost,
 {
@@ -77,6 +93,7 @@ where
     spare_fronts: Vec<ParetoFront<Node::Cost>>,
     targets: ParetoFront<Node::Cost>,
     open: BinaryHeap<Reverse<(<Node::Cost as ParetoCost>::Key, Index)>>,
+    domination: Domination,
 }
 
 struct StoredNode<Node> {
@@ -100,33 +117,46 @@ struct FrontEntry<Cost> {
     index: Index,
 }
 
-impl<Cost: MulticriteriaDijkstraCost + Clone> ParetoFront<Cost> {
+impl<Cost> ParetoFront<Cost> {
     fn new() -> Self {
         Self {
             entries: SmallVec::new(),
         }
     }
 
-    fn is_dominated(&self, cost: &Cost) -> bool {
-        self.entries.iter().any(|entry| entry.cost.dominates(cost))
+    fn is_dominated(&self, cost: &Cost, domination: &impl DominationRelation<Cost>) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| domination.dominates(&entry.cost, cost))
     }
 
     /// Returns true if the given cost is dominated by an entry with a different index.
-    fn is_dominated_by_other(&self, cost: &Cost, index: Index) -> bool {
+    fn is_dominated_by_other(
+        &self,
+        cost: &Cost,
+        index: Index,
+        domination: &impl DominationRelation<Cost>,
+    ) -> bool {
         self.entries
             .iter()
-            .any(|entry| entry.index != index && entry.cost.dominates(cost))
+            .any(|entry| entry.index != index && domination.dominates(&entry.cost, cost))
     }
 
     /// Inserts the given cost and removes all entries dominated by it.
     /// Calls `on_removed` with the index of each removed entry.
     ///
     /// The cost must not be dominated by any entry.
-    fn insert(&mut self, cost: Cost, index: Index, mut on_removed: impl FnMut(Index)) {
-        debug_assert!(!self.is_dominated(&cost));
+    fn insert(
+        &mut self,
+        cost: Cost,
+        index: Index,
+        domination: &impl DominationRelation<Cost>,
+        mut on_removed: impl FnMut(Index),
+    ) {
+        debug_assert!(!self.is_dominated(&cost, domination));
 
         self.entries.retain(|entry| {
-            let dominated = cost.dominates(&entry.cost);
+            let dominated = domination.dominates(&cost, &entry.cost);
             if dominated {
                 on_removed(entry.index);
             }
@@ -148,13 +178,27 @@ impl<Cost: MulticriteriaDijkstraCost + Clone> ParetoFront<Cost> {
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode> ParetoPruneList<Node>
+impl<Node: MulticriteriaDijkstraNode, Domination> ParetoPruneList<Node, Domination>
 where
-    Node::Cost: ParetoCost + Clone,
+    Node::Cost: ParetoCost,
 {
-    /// Returns true if the given cost of the node with the given index is dominated by a target node other than itself.
-    fn is_dominated_by_target(&self, cost: &Node::Cost, index: Index) -> bool {
-        self.targets.is_dominated_by_other(cost, index)
+    /// Creates an empty prune list with the given domination relation.
+    pub fn with_domination(domination: Domination) -> Self {
+        Self {
+            nodes: Vec::new(),
+            fronts: FxHashMap::default(),
+            spare_fronts: Vec::new(),
+            targets: ParetoFront {
+                entries: SmallVec::new(),
+            },
+            open: BinaryHeap::new(),
+            domination,
+        }
+    }
+
+    /// Returns the domination relation.
+    pub fn domination(&self) -> &Domination {
+        &self.domination
     }
 
     /// Returns the number of nodes that were inserted, including nodes that were pruned later.
@@ -178,6 +222,18 @@ where
     pub fn iter_front_sizes(&self) -> impl Iterator<Item = usize> {
         self.fronts.values().map(ParetoFront::len)
     }
+}
+
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
+    ParetoPruneList<Node, Domination>
+where
+    Node::Cost: ParetoCost + Clone,
+{
+    /// Returns true if the given cost of the node with the given index is dominated by a target node other than itself.
+    fn is_dominated_by_target(&self, cost: &Node::Cost, index: Index) -> bool {
+        self.targets
+            .is_dominated_by_other(cost, index, &self.domination)
+    }
 
     /// Iterate over the Pareto fronts of all identifiers.
     ///
@@ -198,31 +254,32 @@ where
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode> MulticriteriaDijkstraPruneList for ParetoPruneList<Node>
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
+    ParetoPruneList<Node, Domination>
 where
     Node::Cost: ParetoCost + Clone,
     Node::Identifier: Hash + Clone,
 {
-    type Node = Node;
-
-    type Index = Index;
-
-    fn insert(
+    /// See [`MulticriteriaDijkstraPruneList::insert`].
+    ///
+    /// This does not require the domination relation to implement [`Default`].
+    #[inline]
+    fn insert_node(
         &mut self,
         NodeWithOptionalPredecessorAndIsTarget {
             node,
             predecessor_index,
             is_target,
-        }: NodeWithOptionalPredecessorAndIsTarget<Self::Node, Self::Index>,
-    ) -> Option<Self::Index> {
+        }: NodeWithOptionalPredecessorAndIsTarget<Node, Index>,
+    ) -> Option<Index> {
         let cost = node.cost();
 
         // Check if node is dominated.
-        if self.targets.is_dominated(cost)
+        if self.targets.is_dominated(cost, &self.domination)
             || self
                 .fronts
                 .get(node.identifier())
-                .is_some_and(|front| front.is_dominated(cost))
+                .is_some_and(|front| front.is_dominated(cost, &self.domination))
         {
             return None;
         }
@@ -235,7 +292,7 @@ where
         self.fronts
             .entry(node.identifier().clone())
             .or_insert_with(|| spare_fronts.pop().unwrap_or_else(ParetoFront::new))
-            .insert(cost.clone(), index, |removed| {
+            .insert(cost.clone(), index, &self.domination, |removed| {
                 nodes[removed].pruned = true;
             });
 
@@ -243,7 +300,8 @@ where
         // Targets dominated by the new target are removed from the target front,
         // but their nodes stay in the fronts of their identifiers.
         if is_target {
-            self.targets.insert(cost.clone(), index, |_| {});
+            self.targets
+                .insert(cost.clone(), index, &self.domination, |_| {});
         }
 
         self.open.push(Reverse((cost.key(), index)));
@@ -254,6 +312,24 @@ where
         });
 
         Some(index)
+    }
+}
+
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
+    MulticriteriaDijkstraPruneList for ParetoPruneList<Node, Domination>
+where
+    Node::Cost: ParetoCost + Clone,
+    Node::Identifier: Hash + Clone,
+{
+    type Node = Node;
+
+    type Index = Index;
+
+    fn insert(
+        &mut self,
+        node: NodeWithOptionalPredecessorAndIsTarget<Self::Node, Self::Index>,
+    ) -> Option<Self::Index> {
+        self.insert_node(node)
     }
 
     fn next(&mut self) -> Option<IndexedNode<&Self::Node, Self::Index>> {
@@ -288,7 +364,7 @@ where
     fn iter_nodes_with_predecessor_at_identifier<'this, 'identifier>(
         &'this self,
         identifier: &'identifier <Self::Node as MulticriteriaDijkstraNode>::Identifier,
-    ) -> impl use<'this, Node>
+    ) -> impl use<'this, Node, Domination>
     + Iterator<Item = NodeWithOptionalPredecessor<&'this Self::Node, Self::Index>>
     where
         Self::Node: 'this,
@@ -323,25 +399,19 @@ where
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode> Default for ParetoPruneList<Node>
+impl<Node: MulticriteriaDijkstraNode, Domination: Default> Default
+    for ParetoPruneList<Node, Domination>
 where
     Node::Cost: ParetoCost,
 {
     fn default() -> Self {
-        Self {
-            nodes: Vec::new(),
-            fronts: FxHashMap::default(),
-            spare_fronts: Vec::new(),
-            targets: ParetoFront {
-                entries: SmallVec::new(),
-            },
-            open: BinaryHeap::new(),
-        }
+        Self::with_domination(Domination::default())
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode> Extend<NodeWithOptionalPredecessorAndIsTarget<Node, Index>>
-    for ParetoPruneList<Node>
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
+    Extend<NodeWithOptionalPredecessorAndIsTarget<Node, Index>>
+    for ParetoPruneList<Node, Domination>
 where
     Node::Cost: ParetoCost + Clone,
     Node::Identifier: Hash + Clone,
@@ -351,19 +421,20 @@ where
         iter: T,
     ) {
         for node in iter {
-            self.insert(node);
+            self.insert_node(node);
         }
     }
 }
 
-impl<Node: MulticriteriaDijkstraNode> Extend<NodeWithIsTarget<Node>> for ParetoPruneList<Node>
+impl<Node: MulticriteriaDijkstraNode, Domination: DominationRelation<Node::Cost>>
+    Extend<NodeWithIsTarget<Node>> for ParetoPruneList<Node, Domination>
 where
     Node::Cost: ParetoCost + Clone,
     Node::Identifier: Hash + Clone,
 {
     fn extend<T: IntoIterator<Item = NodeWithIsTarget<Node>>>(&mut self, iter: T) {
         for NodeWithIsTarget { node, is_target } in iter {
-            self.insert(NodeWithOptionalPredecessorAndIsTarget {
+            self.insert_node(NodeWithOptionalPredecessorAndIsTarget {
                 node,
                 predecessor_index: None,
                 is_target,

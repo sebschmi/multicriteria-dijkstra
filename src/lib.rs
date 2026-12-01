@@ -43,9 +43,27 @@ impl<
     Context: MulticriteriaDijkstraContext<Node = Node>,
 > MulticriteriaDijkstra<PruneList, Context>
 {
-    pub fn new(context: Context) -> Self {
+    pub fn new(context: Context) -> Self
+    where
+        PruneList: Default,
+    {
         Self {
             datastructures: MulticriteriaDijkstraDatastructures::default(),
+            context,
+        }
+    }
+
+    /// Creates a search with the given prune list.
+    ///
+    /// This allows to use a prune list that is configured at construction,
+    /// e.g. a [`ParetoPruneList`](pareto_prune_list::ParetoPruneList) with a domination relation
+    /// created by [`ParetoPruneList::with_domination`](pareto_prune_list::ParetoPruneList::with_domination).
+    ///
+    /// The prune list should be empty.
+    /// It is not cleared by this constructor, but by [`reset`](Self::reset).
+    pub fn with_prune_list(context: Context, prune_list: PruneList) -> Self {
+        Self {
+            datastructures: MulticriteriaDijkstraDatastructures::from_prune_list(prune_list),
             context,
         }
     }
@@ -213,6 +231,13 @@ impl<
 }
 
 impl<PruneList: MulticriteriaDijkstraPruneList> MulticriteriaDijkstraDatastructures<PruneList> {
+    /// Creates the datastructures with the given prune list.
+    ///
+    /// See [`MulticriteriaDijkstra::with_prune_list`].
+    pub fn from_prune_list(prune_list: PruneList) -> Self {
+        Self { prune_list }
+    }
+
     pub fn reset(&mut self) {
         self.prune_list.clear();
     }
@@ -226,7 +251,7 @@ impl<PruneList: MulticriteriaDijkstraPruneList> MulticriteriaDijkstraDatastructu
     }
 }
 
-impl<PruneList: MulticriteriaDijkstraPruneList> Default
+impl<PruneList: MulticriteriaDijkstraPruneList + Default> Default
     for MulticriteriaDijkstraDatastructures<PruneList>
 {
     fn default() -> Self {

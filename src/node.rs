@@ -35,3 +35,27 @@ pub trait MulticriteriaDijkstraCost {
     /// Specifically, two equal nodes must dominate each other.
     fn dominates(&self, other: &Self) -> bool;
 }
+
+/// A domination relation on costs that may depend on data that is not stored in the costs.
+///
+/// This allows to keep parameters of the relation that are the same for all costs (e.g. cost parameters of the search)
+/// out of the costs, such that they do not need to be stored in every node.
+///
+/// Like [`MulticriteriaDijkstraCost::dominates`], the relation is reflexive and transitive, but not antisymmetric.
+///
+/// The default relation [`CostDomination`] forwards to [`MulticriteriaDijkstraCost::dominates`].
+pub trait DominationRelation<Cost> {
+    /// Returns true if cost `a` dominates cost `b`.
+    fn dominates(&self, a: &Cost, b: &Cost) -> bool;
+}
+
+/// The domination relation given by [`MulticriteriaDijkstraCost::dominates`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CostDomination;
+
+impl<Cost: MulticriteriaDijkstraCost> DominationRelation<Cost> for CostDomination {
+    #[inline]
+    fn dominates(&self, a: &Cost, b: &Cost) -> bool {
+        a.dominates(b)
+    }
+}

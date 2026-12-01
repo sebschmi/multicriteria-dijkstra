@@ -4,7 +4,10 @@ use std::cell::RefCell;
 
 use crate::{
     MulticriteriaDijkstra, MulticriteriaDijkstraContext,
-    node::{MulticriteriaDijkstraCost, MulticriteriaDijkstraIdentifier, MulticriteriaDijkstraNode},
+    node::{
+        DominationRelation, MulticriteriaDijkstraCost, MulticriteriaDijkstraIdentifier,
+        MulticriteriaDijkstraNode,
+    },
     pareto_prune_list::{ParetoCost, ParetoPruneList},
     prune_list::{
         IndexedNode, MulticriteriaDijkstraPruneList, NodeWithIsTarget,
@@ -519,4 +522,102 @@ fn equal_costs_keep_the_first_node() {
         closed.push((node.identifier.0, index));
     }
     assert_eq!(closed, [(1, 2), (2, 3)]);
+}
+
+/// Component-wise domination of the first `dimensions` components only.
+///
+/// A domination relation with a parameter that is not stored in the costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixDomination {
+    dimensions: usize,
+}
+
+impl Default for PrefixDomination {
+    fn default() -> Self {
+        Self {
+            dimensions: DIMENSIONS,
+        }
+    }
+}
+
+impl DominationRelation<Cost> for PrefixDomination {
+    fn dominates(&self, a: &Cost, b: &Cost) -> bool {
+        dominates_prefix(&a.values, &b.values, self.dimensions)
+    }
+}
+
+fn dominates_prefix(a: &[u32; DIMENSIONS], b: &[u32; DIMENSIONS], dimensions: usize) -> bool {
+    a[..dimensions]
+        .iter()
+        .zip(&b[..dimensions])
+        .all(|(a, b)| a <= b)
+}
+
+type PrefixSearch = MulticriteriaDijkstra<ParetoPruneList<Node, PrefixDomination>, Context>;
+
+#[test]
+fn random_dags_with_custom_domination_relation() {
+    let mut random = Random(6);
+    for case in 0..300 {
+        let graph = random_graph(&mut random, false);
+        let path_costs = all_path_costs(&graph);
+        for dimensions in 1..=DIMENSIONS {
+            for key_mode in ALL_KEY_MODES {
+                let domination = PrefixDomination { dimensions };
+                let mut dijkstra = PrefixSearch::with_prune_list(
+                    Context {
+                        graph: graph.clone(),
+                        key_mode,
+                        closed: RefCell::new(Vec::new()),
+                    },
+                    ParetoPruneList::with_domination(domination),
+                );
+                dijkstra.search();
+                assert_eq!(dijkstra.prune_list().domination(), &domination);
+                let message = format!(
+                    "case {case}, dimensions {dimensions}, key mode {key_mode:?}, graph {graph:?}"
+                );
+
+                for (vertex, path_costs) in path_costs.iter().enumerate() {
+                    let found: Vec<_> = dijkstra
+                        .iter_costs(&Identifier(vertex))
+                        .map(|cost| cost.values)
+                        .collect();
+
+                    // The found costs are costs of paths.
+                    for cost in &found {
+                        assert!(path_costs.contains(cost), "{message}, vertex {vertex}");
+                    }
+                    // The found costs are pairwise non-dominated.
+                    for (i, a) in found.iter().enumerate() {
+                        for (j, b) in found.iter().enumerate() {
+                            assert!(
+                                i == j || !dominates_prefix(a, b, dimensions),
+                                "{message}, vertex {vertex}"
+                            );
+                        }
+                    }
+                    // Every path cost is dominated by a found cost.
+                    for cost in path_costs {
+                        assert!(
+                            found
+                                .iter()
+                                .any(|found| dominates_prefix(found, cost, dimensions)),
+                            "{message}, vertex {vertex}"
+                        );
+                    }
+                    // With all dimensions, this is the default relation.
+                    if dimensions == DIMENSIONS {
+                        let mut found = found;
+                        found.sort();
+                        assert_eq!(
+                            found,
+                            pareto_minima(path_costs),
+                            "{message}, vertex {vertex}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
